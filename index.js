@@ -221,22 +221,79 @@ require("dotenv").config();
 
 const app = express();
 
-app.use(cors());
+app.use(cors({
+  origin: [
+    "http://localhost:3000",
+    "http://localhost:5173",
+    "https://shoptrack-frontend-ruby.vercel.app"
+  ],
+  methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"]
+}));
+
 app.use(express.json());
 
-// MongoDB Connection
+// =====================================
+// DATABASE CONNECTION
+// =====================================
+
 mongoose.connect(process.env.MONGO_URI)
   .then(async () => {
     console.log("MongoDB Connected Successfully");
+
     try {
-      await mongoose.connection.collection("orders").dropIndex("orderId_1");
-      console.log("Dropped stale orderId_1 index");
-    } catch (e) {
-      // Index already dropped or does not exist
+      // Give old orders without IDs a unique legacy ID.
+      const oldOrders = await Order.find({
+        $or: [
+          { orderid: { $exists: false } },
+          { orderid: null },
+          { orderid: "" }
+        ]
+      }).select("_id");
+
+      for (const order of oldOrders) {
+        await Order.updateOne(
+          { _id: order._id },
+          { $set: { orderid: `OLD-${order._id}` } }
+        );
+      }
+
+      // Replace an old regular unique index with a partial unique index.
+      const indexes = await Order.collection.indexes();
+
+      const oldIndex = indexes.find(
+        index =>
+          index.name === "orderid_1" &&
+          !index.partialFilterExpression
+      );
+
+      if (oldIndex) {
+        await Order.collection.dropIndex("orderid_1");
+      }
+
+      await Order.collection.createIndex(
+        { orderid: 1 },
+        {
+          unique: true,
+          partialFilterExpression: {
+            orderid: { $type: "string" }
+          },
+          name: "orderid_1"
+        }
+      );
+
+      console.log("Order ID index verified");
+    } catch (error) {
+      console.error("Index setup error:", error.message);
     }
   })
-  .catch((err) => console.log("MongoDB Connection Error:", err.message));
+  .catch(err => {
+    console.log("MongoDB Connection Error:", err.message);
+  });
 
+// =====================================
+// PRODUCT SCHEMA
+// =====================================
 
 const productSchema = new mongoose.Schema({
   name: {
@@ -245,7 +302,8 @@ const productSchema = new mongoose.Schema({
   },
   price: {
     type: Number,
-    required: true
+    required: true,
+    min: 0
   },
   category: {
     type: String,
@@ -263,11 +321,13 @@ const productSchema = new mongoose.Schema({
 
 const Product = mongoose.model("Product", productSchema);
 
+// =====================================
+// ORDER SCHEMA
+// =====================================
 
 const orderSchema = new mongoose.Schema({
   orderid: {
     type: String,
-    unique: true,
     required: true
   },
 
@@ -311,8 +371,19 @@ const orderSchema = new mongoose.Schema({
 
 }, { timestamps: true });
 
-const Order = mongoose.model("Order", orderSchema);
+// Partial unique index avoids conflicts with legacy missing IDs.
+orderSchema.index(
+  { orderid: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      orderid: { $type: "string" }
+    },
+    name: "orderid_1"
+  }
+);
 
+const Order = mongoose.model("Order", orderSchema);
 
 // =====================================
 // HOME ROUTE
@@ -322,31 +393,87 @@ app.get("/", (req, res) => {
   res.send("E-Commerce Backend is Running");
 });
 
-
 // =====================================
 // PRODUCT APIs
 // =====================================
 
 // GET ALL PRODUCTS
+
 app.get("/products", async (req, res) => {
   try {
     const products = await Product.find().sort({ createdAt: -1 });
     res.json(products);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ message: err.message });
   }
 });
 
+// ADD PRODUCT
 
-
-// CREATE PRODUCT (Keep this if you already have it below)
 app.post("/products", async (req, res) => {
   try {
-    const newProduct = new Product(req.body);
-    await newProduct.save();
-    res.status(201).json(newProduct);
+    const { name, price, category, image, description } = req.body;
+
+    if (!name || price === undefined || Number(price) <= 0) {
+      return res.status(400).json({
+        message: "Valid product name and price are required"
+      });
+    }
+
+    const product = await Product.create({
+      name,
+      price: Number(price),
+      category,
+      image,
+      description
+    });
+
+    res.status(201).json(product);
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    res.status(400).json({ message: err.message });
+  }
+});
+
+// EDIT PRODUCT
+
+app.put("/products/:id", async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid product ID" });
+    }
+
+    const updatedProduct = await Product.findByIdAndUpdate(
+      req.params.id,
+      req.body,
+      {
+        new: true,
+        runValidators: true
+      }
+    );
+
+    if (!updatedProduct) {
+      return res.status(404).json({ message: "Product not found" });
+    }
+
+    res.json(updatedProduct);
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
+});
+
+// DELETE PRODUCT
+
+app.delete("/products/:id", async (req, res) => {
+  try {
+    const deletedProduct = await Product.findByIdAndDelete(req.params.id);
+
+    if (!deletedProduct) {
+      return res.status(404).json({ message: "Product not found" });
+    }
+
+    res.json({ message: "Product deleted successfully" });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
   }
 });
 
@@ -354,57 +481,90 @@ app.post("/products", async (req, res) => {
 // ORDER APIs
 // =====================================
 
-// CREATE ORDER (Matches App.js handlePlaceOrder)
+// CREATE NEW ORDER
+
 app.post("/orders", async (req, res) => {
   try {
-    const { productId, ordername, ordercontact, orderlocation } = req.body;
+    const {
+      productId,
+      ordername,
+      ordercontact,
+      orderlocation
+    } = req.body;
 
-    // 1. Validate required fields
     if (!productId || !ordername || !ordercontact || !orderlocation) {
-      return res.status(400).json({ message: "All order fields are required" });
+      return res.status(400).json({
+        message: "All order fields are required"
+      });
     }
 
-    // 2. Find the product by ID
+    if (!mongoose.Types.ObjectId.isValid(productId)) {
+      return res.status(400).json({
+        message: "Invalid product ID"
+      });
+    }
+
+    // Find the exact selected product.
     const product = await Product.findById(productId);
+
     if (!product) {
-      return res.status(404).json({ message: "Product not found" });
+      return res.status(404).json({
+        message: "Selected product not found"
+      });
     }
 
-    // 3. Generate a unique String orderid (matches your schema + crypto import)
-    const generatedOrderId = "ORD-" + crypto.randomBytes(3).toString("hex").toUpperCase();
+    // Generate a unique order ID.
+    const generatedOrderId =
+      "ORD-" +
+      Date.now() +
+      "-" +
+      crypto.randomBytes(4).toString("hex").toUpperCase();
 
     const now = new Date();
-    const orderdate = now.toISOString().split("T")[0];
-    const ordertime = now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
-    // 4. Save order matching every field in your orderSchema
     const newOrder = new Order({
       orderid: generatedOrderId,
+
       productId: product._id,
+
       orderproduct: product.name,
-      productimage: product.image || "https://placehold.co/300x180?text=Product",
+      productimage: product.image,
       orderprice: product.price,
+
       ordername,
       ordercontact,
       orderlocation,
+
       orderpayment: "Cash on Delivery",
       orderstatus: "Order Placed",
-      orderdate,
-      ordertime,
+
+      orderdate: now.toISOString().split("T")[0],
+      ordertime: now.toLocaleTimeString("en-IN", {
+        hour: "2-digit",
+        minute: "2-digit"
+      })
     });
 
     await newOrder.save();
 
-    // 5. Return { order: newOrder } so App.js can read response.data.order.orderid
-    res.status(201).json({ order: newOrder });
+    console.log("New Order Created:", newOrder.orderid);
+
+    res.status(201).json({
+      message: "Order placed successfully",
+      order: newOrder
+    });
+
   } catch (err) {
     console.error("Create Order Error:", err);
-    res.status(500).json({ message: err.message || "Failed to place order" });
+
+    res.status(500).json({
+      message: err.message || "Failed to place order"
+    });
   }
 });
 
-// GET ALL ORDERS (For OrderTracking.jsx)
 // GET ALL ORDERS
+
 app.get("/orders", async (req, res) => {
   try {
     const orders = await Order.find().sort({ createdAt: -1 });
@@ -414,75 +574,59 @@ app.get("/orders", async (req, res) => {
   }
 });
 
-// GET SINGLE ORDER BY ORDERID (e.g. /orders/ORD-A1B2C3)
-// 1. Keep your GET all orders route above it
-app.get("/orders", async (req, res) => {
-  try {
-    const orders = await Order.find().sort({ createdAt: -1 });
-    res.json(orders);
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-});
+// GET EXACT ORDER BY ORDER ID
 
-// 2. PASTE THIS ROUTE RIGHT HERE (replaces any old app.get("/orders/:orderid"))
-app.get("/orders/:query", async (req, res) => {
+app.get("/orders/:orderid", async (req, res) => {
   try {
-    const q = req.params.query.trim();
-    const isObjectId = mongoose.Types.ObjectId.isValid(q);
-
     const order = await Order.findOne({
-      $or: [
-        { orderid: { $regex: new RegExp(`^${q}$`, "i") } },
-        { orderproduct: { $regex: new RegExp(q, "i") } },
-        ...(isObjectId ? [{ productId: q }] : [])
-      ]
-    }).sort({ createdAt: -1 });
+      orderid: req.params.orderid
+    });
 
     if (!order) {
-      return res.status(404).json({ message: "No matching order found" });
+      return res.status(404).json({
+        message: "Order not found"
+      });
     }
 
     res.json(order);
+
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
 });
 
-// 3. Keep your PUT /orders/:orderid and app.listen(...) below it
+// UPDATE ORDER STATUS
 
-
-// UPDATE ORDER STATUS (Optional: for updating Shipped / In Transit / Delivered)
 app.put("/orders/:orderid", async (req, res) => {
   try {
     const updatedOrder = await Order.findOneAndUpdate(
       { orderid: req.params.orderid },
-      req.body,
-      { new: true }
+      { $set: req.body },
+      {
+        new: true,
+        runValidators: true
+      }
     );
+
     if (!updatedOrder) {
-      return res.status(404).json({ message: "Order not found" });
+      return res.status(404).json({
+        message: "Order not found"
+      });
     }
+
     res.json(updatedOrder);
+
   } catch (err) {
     res.status(400).json({ message: err.message });
   }
 });
-// DELETE PRODUCT BY MONGODB _id
-app.delete("/products/:id", async (req, res) => {
-  try {
-    const deletedProduct = await Product.findByIdAndDelete(req.params.id);
-    if (!deletedProduct) {
-      return res.status(404).json({ message: "Product not found" });
-    }
-    res.json({ message: "Product deleted successfully" });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
 
+// =====================================
+// SERVER
+// =====================================
 
 const PORT = process.env.PORT || 5000;
+
 app.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`);
+  console.log(`Server running on port ${PORT}`);
 });
