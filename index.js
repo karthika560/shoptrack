@@ -213,6 +213,8 @@ app.listen(PORT, () => {
   console.log("Server running on http://localhost:" + PORT);
 });*/
 
+
+
 const express = require("express");
 const cors = require("cors");
 const mongoose = require("mongoose");
@@ -596,33 +598,43 @@ app.get("/orders/:orderid", async (req, res) => {
 });
 
 // UPDATE ORDER STATUS
-
 app.put("/orders/:orderid", async (req, res) => {
   try {
+    const update = { ...req.body };
+
+    const now = new Date();
+    const date = now.toISOString().split("T")[0];
+    const time = now.toLocaleTimeString("en-IN", {
+      hour: "2-digit",
+      minute: "2-digit"
+    });
+
+    if (update.orderstatus === "Shipped") {
+      update.shippeddate = date;
+      update.shippedtime = time;
+    } else if (update.orderstatus === "In Transit") {
+      update.transitdate = date;
+      update.transittime = time;
+    } else if (update.orderstatus === "Delivered") {
+      update.delivereddate = date;
+      update.deliveredtime = time;
+    }
+
     const updatedOrder = await Order.findOneAndUpdate(
       { orderid: req.params.orderid },
-      { $set: req.body },
-      {
-        new: true,
-        runValidators: true
-      }
+      { $set: update },
+      { new: true, runValidators: true }
     );
 
     if (!updatedOrder) {
-      return res.status(404).json({
-        message: "Order not found"
-      });
+      return res.status(404).json({ message: "Order not found" });
     }
 
     res.json(updatedOrder);
-
   } catch (err) {
     res.status(400).json({ message: err.message });
   }
 });
-
-// =====================================
-// SERVER
 // =====================================
 
 const PORT = process.env.PORT || 5000;
@@ -630,3 +642,72 @@ const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 });
+
+
+
+/*
+const express = require('express');
+const mongoose = require('mongoose');
+const cors = require('cors');
+
+const app = express();
+app.use(express.json());
+app.use(cors());
+const atlasURI = 'mongodb+srv://karthika:karthika7@cluster0.zrqvpf8.mongodb.net/expenseTrackerDB?retryWrites=true&w=majority';
+mongoose.connect(atlasURI)
+  .then(() => console.log('Connected to MongoDB Atlas'))
+  .catch((err) => console.error('MongoDB Atlas connection error:', err));
+
+const expenseSchema = new mongoose.Schema({
+  productId: { type: String, required: true, unique: true, trim: true },
+  productName: { type: String, required: true },
+  category: { type: String, required: true },
+  price: { type: Number, required: true }
+});
+const Expense = mongoose.model('Expense', expenseSchema);
+app.post('/expenses', async (req, res) => {
+  try {
+    const newExpense = new Expense(req.body);
+    await newExpense.save();
+    res.status(201).json(newExpense);
+  } catch (err) {
+    if (err.code === 11000) {
+      return res.status(400).json({ error: 'Product ID already exists! Please enter a unique Product ID.' });
+    }
+    res.status(400).json({ error: err.message });
+  }
+});
+app.put('/expenses/:productId', async (req, res) => {
+  try {
+    const updated = await Expense.findOneAndUpdate(
+      { productId: req.params.productId },
+      req.body,
+      { returnDocument: 'after', runValidators: true }
+    );
+    if (!updated) return res.status(404).json({ message: 'Product ID not found' });
+    res.json(updated);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+app.get('/expenses', async (req, res) => {
+  try {
+    const expenses = await Expense.find();
+    res.json(expenses);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/expenses/:id', async (req, res) => {
+  try {
+    const deleted = await Expense.findByIdAndDelete(req.params.id);
+    if (!deleted) return res.status(404).json({ message: 'Product not found' });
+    res.json({ message: 'Deleted successfully' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.listen(5000, () => console.log('Server running on port 5000'));
+*/
